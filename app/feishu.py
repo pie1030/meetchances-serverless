@@ -39,50 +39,27 @@ class FeishuAPIError(RuntimeError):
         self.code = code
 
 
-class FeishuBitableClient:
-    """读写一张多维表格。
+class FeishuAppClient:
+    """持有应用凭证并缓存 tenant_access_token。
 
-    实例会缓存 tenant_access_token，所以要复用同一个实例，不要每个请求新建。
+    令牌按应用维度缓存，与具体调用哪个接口无关，所以「读写多维表格」（app/feishu.py）
+    和「发群消息 / 查通讯录」（app/feishu_im.py）共用这一层。实例会缓存令牌，要复用
+    同一个实例，不要每个请求新建。
     """
 
     def __init__(
         self,
         app_id: str,
         app_secret: str,
-        app_token: str,
-        table_id: str,
         base_url: str = DEFAULT_BASE_URL,
         timeout: float = 10.0,
     ) -> None:
         self.app_id = app_id
         self.app_secret = app_secret
-        self.app_token = app_token
-        self.table_id = table_id
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self._access_token: str | None = None
         self._token_expires_at = 0.0
-
-    @classmethod
-    def from_env(cls) -> FeishuBitableClient:
-        """从环境变量构建客户端，缺任何一项都抛 FeishuConfigError。"""
-        missing = [key for key in REQUIRED_ENV_VARS if not os.getenv(key)]
-        if missing:
-            raise FeishuConfigError(f"缺少环境变量：{', '.join(missing)}")
-        return cls(
-            app_id=os.environ["FEISHU_APP_ID"],
-            app_secret=os.environ["FEISHU_APP_SECRET"],
-            app_token=os.environ["FEISHU_APP_TOKEN"],
-            table_id=os.environ["FEISHU_TABLE_ID"],
-            base_url=os.getenv("FEISHU_BASE_URL", DEFAULT_BASE_URL),
-        )
-
-    @property
-    def _records_url(self) -> str:
-        return (
-            f"{self.base_url}/bitable/v1/apps/{self.app_token}"
-            f"/tables/{self.table_id}/records"
-        )
 
     @staticmethod
     def _parse(response: httpx.Response, action: str) -> dict[str, Any]:
@@ -128,6 +105,46 @@ class FeishuBitableClient:
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json; charset=utf-8",
         }
+
+
+class FeishuBitableClient(FeishuAppClient):
+    """读写一张多维表格。"""
+
+    def __init__(
+        self,
+        app_id: str,
+        app_secret: str,
+        app_token: str,
+        table_id: str,
+        base_url: str = DEFAULT_BASE_URL,
+        timeout: float = 10.0,
+    ) -> None:
+        super().__init__(
+            app_id=app_id, app_secret=app_secret, base_url=base_url, timeout=timeout
+        )
+        self.app_token = app_token
+        self.table_id = table_id
+
+    @classmethod
+    def from_env(cls) -> FeishuBitableClient:
+        """从环境变量构建客户端，缺任何一项都抛 FeishuConfigError。"""
+        missing = [key for key in REQUIRED_ENV_VARS if not os.getenv(key)]
+        if missing:
+            raise FeishuConfigError(f"缺少环境变量：{', '.join(missing)}")
+        return cls(
+            app_id=os.environ["FEISHU_APP_ID"],
+            app_secret=os.environ["FEISHU_APP_SECRET"],
+            app_token=os.environ["FEISHU_APP_TOKEN"],
+            table_id=os.environ["FEISHU_TABLE_ID"],
+            base_url=os.getenv("FEISHU_BASE_URL", DEFAULT_BASE_URL),
+        )
+
+    @property
+    def _records_url(self) -> str:
+        return (
+            f"{self.base_url}/bitable/v1/apps/{self.app_token}"
+            f"/tables/{self.table_id}/records"
+        )
 
     async def create_record(self, fields: dict[str, Any]) -> str:
         """新增一条记录，返回 record_id。"""

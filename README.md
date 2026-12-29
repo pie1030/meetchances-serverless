@@ -17,6 +17,7 @@ MeetChances 的通用 Serverless 后端仓库。
 | --- | --- | --- |
 | `health` | `GET /health` | 存活探针，部署后第一件事就是打它 |
 | `website` | `POST /contact` | 两个官网的「联系我们」表单：写入飞书多维表格，并往飞书群发通知卡片 |
+| `talent_demand` | `POST /talent-demand/notify` | 专家端问题反馈通知：渲染卡片（@ 岗位创建人/更新人）并发飞书群，供 meetchances-platform 后端调用 |
 
 ## 项目结构
 
@@ -24,7 +25,8 @@ MeetChances 的通用 Serverless 后端仓库。
 meetchances-serverless/
 ├── app/
 │   ├── main.py                  # 创建 FastAPI app，注册聚合路由与 CORS
-│   ├── feishu.py                # 飞书多维表格客户端（跨模块共享）
+│   ├── feishu.py                # 飞书应用客户端基类（令牌缓存）与多维表格客户端
+│   ├── feishu_im.py             # 飞书 IM / 通讯录客户端：发群卡片、union_id 换 open_id
 │   ├── feishu_bot.py            # 群机器人 Webhook 客户端（跨模块共享）
 │   └── api/
 │       ├── router.py            # 聚合路由：所有业务模块在此挂载
@@ -32,12 +34,17 @@ meetchances-serverless/
 │       │   ├── router.py        # GET /health
 │       │   ├── service.py       # 健康状态逻辑
 │       │   └── schemas.py       # 响应模型
-│       └── website/             # 官网模块
-│           ├── router.py        # POST /contact
-│           ├── service.py       # 来源判定、必填校验、字段映射
-│           ├── card.py          # 群通知卡片渲染
-│           ├── schemas.py       # 请求/响应模型
-│           └── sites.py         # 官网注册表：CORS 白名单与来源映射的唯一来源
+│       ├── website/             # 官网模块
+│       │   ├── router.py        # POST /contact
+│       │   ├── service.py       # 来源判定、必填校验、字段映射
+│       │   ├── card.py          # 群通知卡片渲染
+│       │   ├── schemas.py       # 请求/响应模型
+│       │   └── sites.py         # 官网注册表：CORS 白名单与来源映射的唯一来源
+│       └── talent_demand/       # 专家端问题反馈通知模块
+│           ├── router.py        # POST /talent-demand/notify
+│           ├── service.py       # open_id 解析与缓存、发群重试
+│           ├── card.py          # 反馈通知卡片渲染
+│           └── schemas.py       # 请求/响应模型
 ├── tests/                       # 见「测试」一节
 ├── run.sh                       # 火山引擎入口，兼作本地启动
 ├── package.sh                   # 打包函数代码包
@@ -55,7 +62,8 @@ meetchances-serverless/
 | 位置 | 职责 |
 | --- | --- |
 | `app/main.py` | 只创建 app、注册 `api_router` 与 CORS，不含任何业务路由 |
-| `app/feishu.py` | 多维表格读写；用应用凭证，缓存 `tenant_access_token`。表格列名归各模块自己管 |
+| `app/feishu.py` | 多维表格读写客户端与公共基类 `FeishuAppClient`（应用凭证 + `tenant_access_token` 缓存）。表格列名归各模块自己管 |
+| `app/feishu_im.py` | 飞书 IM / 通讯录客户端：以应用身份发群卡片、按 `union_id` 查 `open_id` |
 | `app/feishu_bot.py` | 群机器人 Webhook；只管把卡片发出去，不管卡片长什么样 |
 | `app/api/router.py` | 唯一的路由注册点，新增模块只需在此 `include_router` 一行 |
 | `<module>/router.py` | HTTP 层：路径、入参校验、响应模型，不写业务逻辑 |
@@ -105,14 +113,22 @@ curl http://127.0.0.1:8000/health   # {"status":"ok"}
 | `FEISHU_BOT_WEBHOOK_SECRET` | 否 | 仅当机器人开了签名校验时才配。没开却配上，请求会被拒收 |
 | `FEISHU_BITABLE_VIEW_URL` | 否 | 卡片「查看记录」按钮的跳转地址，填表格视图 URL 原样即可。不配就不显示按钮 |
 | `FEISHU_BASE_URL` | 否 | 飞书开放平台域名，默认 `https://open.feishu.cn`，仅私有化部署需要 |
+| `TALENT_DEMAND_FEISHU_APP_ID` | 是（反馈通知用） | 「专家向导」应用凭证，与上面 `FEISHU_APP_ID` 不是同一个应用 |
+| `TALENT_DEMAND_FEISHU_APP_SECRET` | 是（反馈通知用） | 同上 |
+| `TALENT_DEMAND_CHAT_ID` | 是（反馈通知用） | 反馈通知目标群 `chat_id` |
+| `TALENT_DEMAND_NOTIFY_TOKEN` | 是（反馈通知用） | 调用方共享令牌，请求头 `X-Notify-Token` 必须一致 |
+| `TALENT_DEMAND_BITABLE_URL` | 否 | 反馈表格视图地址，卡片「打开反馈记录」按钮拼 `&record={record_id}`。不配就不显示按钮 |
 
 Webhook 地址等同凭证——谁拿到都能往群里发消息——按密钥对待。
 
-四个必需变量缺任意一个时，`/health` 照常可用，`POST /contact` 返回
-`503 服务暂不可用`。
+每项能力各自校验自己的变量：官网模块的四个必需变量缺任意一个时，`/health` 照常可用，
+`POST /contact` 返回 `503 服务暂不可用`；专家端反馈通知的
+`TALENT_DEMAND_FEISHU_APP_ID / SECRET / CHAT_ID / NOTIFY_TOKEN` 缺任意一个时，
+`POST /talent-demand/notify` 返回 `503 服务暂不可用`。
 
-飞书侧前置条件：应用已开通多维表格读写权限、已发布版本，并被加为目标表格的**可编辑**
-协作者。三者缺一都会在写入时报权限错误。
+飞书侧前置条件：官网模块的应用已开通多维表格读写权限、已发布版本，并被加为目标表格的
+**可编辑**协作者；反馈通知应用（「专家向导」）需开通发消息与通讯录用户信息读取权限、
+已发布版本，且机器人被拉进目标群。缺任一项都会在调用时报权限错误。
 
 ## API
 
@@ -190,6 +206,41 @@ const msg = typeof data.detail === 'string' ? data.detail : '提交失败，请�
 FastAPI 后台任务里：响应先返回给前端，多一次飞书调用不拖慢提交；发送失败只记日志，
 `POST /contact` 仍返回 200 —— 记录已经写进表格了。
 
+### POST /talent-demand/notify
+
+专家端问题反馈的通知接口：反馈由 meetchances-platform 后端写入多维表格后，把通知内容
+提交到这里，由本服务渲染卡片并发到飞书群（`TALENT_DEMAND_CHAT_ID`）。请求头必须带
+`X-Notify-Token: <TALENT_DEMAND_NOTIFY_TOKEN>`，否则返回 401。
+
+请求体字段（除 `record_id` 外都可选）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `record_id` | string | 多维表格记录 ID，卡片按钮拼 `&record=` 定位该行 |
+| `application_id` | string | 申请 ID，只用于日志定位 |
+| `detail` | string | 反馈详情，卡片里截断到 500 字 |
+| `need_contact` | bool | 是否需要电话联系：true 红色标题「需要电话联系」，false 蓝色「无需联系」 |
+| `phone_number` | string \| null | 联系电话，空则显示「未留」 |
+| `talent_id` / `talent_name` | int / string | 提交专家 |
+| `job` | object \| null | `{title, creator, updater}`；creator/updater 为 `{id, name, union_id}` |
+| `project` | object \| null | `{name, operators:[{name, email}]}` |
+| `source_channel` | string \| null | 专家来源渠道 |
+
+卡片布局：头部（红/蓝）→ 详情 → 提交专家 / 联系电话 → 关联岗位（创建人｜更新人，能解析
+`open_id` 就 @，否则纯文本姓名）→ 关联项目（项目运营人员纯文本）→ 专家来源渠道 →
+「打开反馈记录」按钮。`open_id` 通过通讯录接口用 `union_id` 换取，进程内缓存 7 天，
+失败负缓存 1 小时。
+
+响应：
+
+| 状态码 | body | 含义 |
+| --- | --- | --- |
+| `200` | `{"ok":true,"sent":true}` | 已发送 |
+| `200` | `{"ok":true,"sent":false}` | 重试 2 次后仍发不出去，调用方据 `sent` 记日志 |
+| `401` | `{"detail":"未授权"}` | 令牌缺失或不一致 |
+| `503` | `{"detail":"服务暂不可用"}` | 环境变量缺失 |
+| `422` | Pydantic 校验错误 | 字段超长或缺 `record_id` |
+
 ## 测试
 
 ```bash
@@ -206,6 +257,7 @@ uv run pytest
 | `tests/test_contact.py` | `POST /contact` 的校验、字段映射、错误处理 |
 | `tests/test_cors.py` | 跨域放行与站点注册表守卫 |
 | `tests/test_notify.py` | 群通知卡片的内容与发送时机 |
+| `tests/test_talent_demand.py` | 专家端反馈通知：卡片内容、open_id 缓存、重试、令牌鉴权 |
 | `tests/test_feishu_live.py` | 真连飞书的字段自检（默认跳过） |
 
 真连飞书的两档，需要 `.env`：

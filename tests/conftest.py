@@ -16,6 +16,12 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from app.api.talent_demand import service as talent_demand_service
+from app.api.talent_demand.router import (
+    NotifyConfig,
+    get_im_client,
+    get_notify_config,
+)
 from app.api.website.router import get_bot, get_feishu_client
 from app.main import app
 
@@ -68,6 +74,27 @@ class StubBot:
             self.cards.append(card)
 
 
+class StubIMClient:
+    """记录发出去的卡片和查询过的 union_id；errors 里的异常按顺序在发送时抛出。"""
+
+    def __init__(self) -> None:
+        self.open_ids: dict[str, str] = {}
+        self.queries: list[str] = []
+        self.sent: list[tuple[str, dict[str, Any]]] = []
+        self.attempts = 0
+        self.errors: list[Exception] = []
+
+    async def get_open_id_by_union_id(self, union_id: str) -> str | None:
+        self.queries.append(union_id)
+        return self.open_ids.get(union_id)
+
+    async def send_card_to_chat(self, chat_id: str, card: dict[str, Any]) -> None:
+        self.attempts += 1
+        if self.errors:
+            raise self.errors.pop(0)
+        self.sent.append((chat_id, card))
+
+
 @pytest.fixture()
 def stub() -> Iterator[StubFeishuClient]:
     client = StubFeishuClient()
@@ -75,6 +102,21 @@ def stub() -> Iterator[StubFeishuClient]:
     yield client
     # 只摘掉自己那一项，不 clear()：否则会顺手清掉 bot fixture 的 override。
     app.dependency_overrides.pop(get_feishu_client, None)
+
+
+@pytest.fixture()
+def demand() -> Iterator[StubIMClient]:
+    """替换专家端反馈通知的配置与飞书 IM 客户端，顺便清空进程内 open_id 缓存。"""
+    talent_demand_service.reset_open_id_cache()
+    client = StubIMClient()
+    app.dependency_overrides[get_im_client] = lambda: client
+    app.dependency_overrides[get_notify_config] = lambda: NotifyConfig(
+        chat_id="oc_stub", token="test-token"
+    )
+    yield client
+    app.dependency_overrides.pop(get_im_client, None)
+    app.dependency_overrides.pop(get_notify_config, None)
+    talent_demand_service.reset_open_id_cache()
 
 
 @pytest.fixture(autouse=True)
